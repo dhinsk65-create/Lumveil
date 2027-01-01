@@ -78,14 +78,28 @@ def _load_target_code():
          if isinstance(node, ast.FunctionDef) and node.name == "_resource_dir"),
         None,
     )
+    import time
+    sys_path_added = False
+    if str(SOURCE.parent) not in sys.path:
+        sys.path.insert(0, str(SOURCE.parent))
+        sys_path_added = True
+    try:
+        import lumveil_gpu
+        import lumveil_restore
+    finally:
+        if sys_path_added:
+            sys.path.remove(str(SOURCE.parent))
     namespace = {
         "__file__": str(SOURCE),
         "os": os,
         "sys": sys,
+        "time": time,
         "threading": threading,
         "json": json,
         "tempfile": tempfile,
         "math": math, "re": re, "base64": base64, "subprocess": subprocess,
+        "lumveil_gpu": lumveil_gpu,
+        "lumveil_restore": lumveil_restore,
         "analyze_frame": lambda *_args, **_kwargs: {
             "lum_mean": 140.0, "lum_std": 45.0, "chroma": 30.0,
         },
@@ -618,6 +632,7 @@ class StabilityTests(unittest.TestCase):
         player._closing = False
         player._denoise = False
         player._gpu_amf_frc = False
+        player._gpu_rtx_vsr = False
         player._resume_positions = {}
         player._resume_enabled = False
         player._apply_all_adj = lambda: None

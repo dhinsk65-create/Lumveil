@@ -19,12 +19,18 @@ import mpv
 from PIL import Image, ImageTk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+import lumveil_gpu
+import lumveil_restore
+
 # ── 定数 ─────────────────────────────────────────────────────────────────
 SEEK_SEC       = 5
 PREV_W, PREV_H = 192, 108
 CACHE_MAX      = 30
 SNAP_STEP      = 2
-APP_VERSION     = "2.1.0"
+APP_VERSION     = "2.2.0"
 GITHUB_REPO     = "dhinsk65-create/Lumveil"
 GITHUB_URL      = f"https://github.com/{GITHUB_REPO}"
 UPDATE_CHECK_INTERVAL = 6 * 60 * 60
@@ -51,6 +57,7 @@ def _resource_dir(name, script_dir=None, executable=None, frozen=None):
 _SHADER_DIR = _resource_dir("shaders")
 _RT_CONTRAST_SHADER_PATH = os.path.join(_SHADER_DIR, "lumveil_auto_contrast.glsl")
 _RT_SHADOW_SHADER_PATH = os.path.join(_SHADER_DIR, "lumveil_shadow_lift.glsl")
+_RT_LUMA_RESTORE_SHADER_PATH = os.path.join(_SHADER_DIR, "lumveil_luma_restore.glsl")
 
 if not FFMPEG:
     for _ffmpeg_candidate in (
@@ -101,8 +108,33 @@ WINDOW_SETTINGS = os.path.join(_BASE_DIR, "window_settings.json")
 BOOKMARKS_FILE  = os.path.join(_BASE_DIR, "bookmarks.json")
 
 
+LOG_FILE        = os.path.join(_BASE_DIR, "lumveil.log")
+_LOG_MAX_BYTES  = 256 * 1024
+_LOG_LOCK       = threading.Lock()
+
+
+def _log_exception(context, exc):
+    """Best-effort size-bounded diagnostic log for otherwise non-fatal errors."""
+    try:
+        with _LOG_LOCK:
+            if os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) >= _LOG_MAX_BYTES:
+                backup = LOG_FILE + ".1"
+                try:
+                    os.replace(LOG_FILE, backup)
+                except OSError:
+                    pass
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] {context}: {type(exc).__name__}: {exc}\n")
+    except OSError:
+        pass
+
+
 def _atomic_write_json(path, data, **kwargs):
-    """Keep the previous settings intact until a complete new file is durable."""
+    """Keep the previous settings intact until a complete new file is durable.
+
+    Retries transient Windows PermissionError locks caused by antivirus/indexers.
+    """
     path = os.path.abspath(path)
     fd, temporary = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.",
                                      suffix=".tmp", dir=os.path.dirname(path))
@@ -111,7 +143,16 @@ def _atomic_write_json(path, data, **kwargs):
             json.dump(data, output, **kwargs)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, path)
+        delay = 0.01
+        for attempt in range(6):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt >= 5:
+                    raise
+                time.sleep(delay)
+                delay *= 1.8
     finally:
         try:
             os.unlink(temporary)
@@ -177,10 +218,14 @@ PICTURE_MODES = {
 # AUTO（リアルタイム暗所自動調整）の強度モード
 # 値は (強度倍率, 意図的暗所での残存補正下限)
 RT_MODES = {
-    "控えめ":       (0.4, 0.10),
-    "標準":         (0.6, 0.20),
-    "見やすさ優先": (0.9, 0.35),
-    "極暗":         (0.9, 0.35),
+    "弱":   (0.4, 0.10),
+    "標準": (0.6, 0.20),
+    "強":   (0.9, 0.35),
+}
+_RT_MODE_ALIASES = {
+    "控えめ": "弱",
+    "見やすさ優先": "強",
+    "極暗": "強",
 }
 
 # フォルダ内連続再生・複数ファイルD&D時の対象拡張子（open_fileのフィルタと同一）
@@ -449,21 +494,17 @@ def _apply_dark_titlebar(window):
 
 # AUTO強度モードの表示色(操作バーの⚡AUTOボタンはテキスト固定・色でモードを示す)
 RT_MODE_COLORS = {
-    "OFF":          COL_TXT,
-    "控えめ":       COL_BLU,
-    "標準":         COL_GRN,
-    "見やすさ優先": COL_YEL,
-    "極暗":         COL_PUR,
+    "OFF":  COL_TXT,
+    "弱":   COL_BLU,
+    "標準": COL_GRN,
+    "強":   COL_YEL,
 }
 
-# 操作バーは狭幅でもA-Bなど隣接操作を圧迫しない短縮名を使う。
-# 設定値・メニュー・保存データでは従来の正式名を維持する。
 RT_MODE_TOOLBAR_LABELS = {
     "OFF": "OFF",
-    "控えめ": "控えめ",
+    "弱": "弱",
     "標準": "標準",
-    "見やすさ優先": "見やすさ",
-    "極暗": "極暗",
+    "強": "強",
 }
 
 # 用途別画質プリセット。詳細設定を知らなくても、画質と負荷の優先度を選べる。
@@ -595,15 +636,24 @@ def analyze_frame(path, pos_sec):
     return _frame_stats(img)
 
 
-def analyze_current_frame(player, dark_thresh=60, crush_thresh=25):
-    """リアルタイム補正用: 現在表示中のフレームをmpvから直接取得して解析する。
-    ffmpegのプロセス起動・ファイル再オープンが不要になり、AUTO稼働中の
-    CPU/ディスク負荷を大幅に減らせる（0.5秒毎にffmpegを起動していたのを廃止）。"""
+def analyze_current_frame_image(player):
+    """現在表示中のフレームをmpvから直接取得して64x36 Pillow画像で返す。"""
     try:
         img = player.screenshot_raw(includes="video")
     except Exception:
         return None
-    img = img.resize((64, 36))
+    if img is None:
+        return None
+    return img.resize((64, 36))
+
+
+def analyze_current_frame(player, dark_thresh=60, crush_thresh=25):
+    """リアルタイム補正用: 現在表示中のフレームをmpvから直接取得して解析する。
+    ffmpegのプロセス起動・ファイル再オープンが不要になり、AUTO稼働中の
+    CPU/ディスク負荷を大幅に減らせる（0.5秒毎にffmpegを起動していたのを廃止）。"""
+    img = analyze_current_frame_image(player)
+    if img is None:
+        return None
     return _frame_stats(img, dark_thresh=dark_thresh, crush_thresh=crush_thresh)
 
 
@@ -650,6 +700,14 @@ class VideoPlayer:
         # GLSLシェーダーへ渡すパラメータの一元管理（個別にsetすると互いに上書きし合うため）
         self._shader_opts = {"auto_contrast": 0.0, "shadow_lift": 0.0}
         self._last_shader_opts = None
+        # Luma Restore Studio由来の次世代暗闇補正ステート
+        self._lr_mode = "global_tone"
+        self._lr_overlay = False
+        self._lr_temporal = lumveil_restore.TemporalRestoreState()
+        self._lr_pending_opts = None
+        self._lr_current_opts = None
+        self._rt_state_lock = threading.Lock()
+        self._gpu_info = lumveil_gpu.detect_gpus()
 
         self._denoise = False
 
@@ -666,6 +724,8 @@ class VideoPlayer:
         self._gpu_tonemapping = "auto"
         self._gpu_deinterlace = False
         self._gpu_amf_frc     = False  # AMD AMF専用のGPUハードウェアフレーム補間
+        self._gpu_rtx_vsr     = False  # NVIDIA RTX Video Super Resolution (d3d11vpp)
+        self._gpu_vo          = "gpu"  # gpu / gpu-next (次回起動時反映)
         self._gpu_glsl        = []   # list of absolute shader paths
         self._quality_preset  = "カスタム"
         self._applying_quality_preset = False
@@ -749,11 +809,16 @@ class VideoPlayer:
             keep_open="yes",
             keep_open_pause=False,
             loglevel="error",
-            vo="gpu",
+            vo=self._gpu_vo if self._gpu_vo in ("gpu", "gpu-next") else "gpu",
             hwdec="no",
         )
         if sys.platform == "win32":
             mpv_kwargs["gpu_api"] = "d3d11"
+        def _mpv_log_handler(level, prefix, text):
+            msg = (text or "").strip()
+            if level in ("fatal", "error") and msg:
+                _log_exception(f"mpv/{level}/{prefix}", RuntimeError(msg))
+        mpv_kwargs["log_handler"] = _mpv_log_handler
         self.player = mpv.MPV(**mpv_kwargs)
         self.player.volume = 80
         # mpv creates a native child window.  Raise the Tk overlays after it
@@ -1061,7 +1126,7 @@ class VideoPlayer:
         if self._closing:
             return
         self._after_current_file(200, self._apply_all_adj)
-        if self._denoise or self._gpu_amf_frc:
+        if self._denoise or self._gpu_amf_frc or self._gpu_rtx_vsr:
             self._after_current_file(300, self._apply_vf_chain)
         resume_sec = self._resume_positions.get(self._current_path) if self._resume_enabled else None
         if resume_sec:
@@ -2904,6 +2969,28 @@ class VideoPlayer:
         if self._rt_enabled:
             self._shadow_lift_scale.config(state=tk.DISABLED)
 
+        # Luma Restore 方式選択 & 暗部マスク可視化
+        lr_row = tk.Frame(win, bg=surface)
+        lr_row.pack(fill=tk.X, padx=12, pady=(0, 5))
+        tk.Label(lr_row, text="暗闇補正方式:", width=SETTING_LABEL_W, anchor="w",
+                 bg=surface, fg=COL_TXT, font=("Segoe UI", 10)).pack(side=tk.LEFT)
+        self._lr_mode_btns = {}
+        for mkey, mlabel in (("global_tone", "グローバル階調"), ("local_retinex", "局所Retinex")):
+            mb = self._btn(lr_row, mlabel,
+                           lambda m=mkey: self._select_lr_mode(m),
+                           bg=surface, font=("Segoe UI", 9), pad=(8, 3))
+            mb.pack(side=tk.LEFT, padx=2)
+            self._lr_mode_btns[mkey] = mb
+            self._set_button_selected(mb, mkey == self._lr_mode, "accent")
+        self._lr_overlay_btn = self._btn(
+            lr_row, "暗部マスク", self._toggle_lr_overlay,
+            bg=surface, font=("Segoe UI", 9), pad=(8, 3),
+            tooltip="補正が効いている暗部範囲をヒートマップ表示します")
+        self._lr_overlay_btn.pack(side=tk.LEFT, padx=(8, 2))
+        self._set_button_selected(self._lr_overlay_btn, self._lr_overlay, "success")
+        tk.Label(lr_row, text="※AUTO強度（弱〜強）の計算方式",
+                 bg=surface, fg=COL_DIM, font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=6)
+
         br2 = tk.Frame(win, bg=surface, pady=4)
         br2.pack()
         self._btn(br2, "設定を保存", self._save_adj,
@@ -3039,11 +3126,8 @@ class VideoPlayer:
         ("spline36", "Spline36  （推奨）"),
         ("lanczos",  "Lanczos   （高品質）"),
     ]
-    _HWDEC_OPTIONS = [
-        ("auto-safe", "オン（推奨）"),
-        ("auto",      "オン（強制・実験的）"),
-        ("no",        "オフ（CPUで処理）"),
-    ]
+    _HWDEC_OPTIONS = list(lumveil_gpu.HWDEC_OPTIONS)
+    _VO_OPTIONS = list(lumveil_gpu.VO_OPTIONS)
     _DITHER_OPTIONS = [
         ("fruit",   "fruit  （高品質・デフォルト）"),
         ("ordered", "ordered（軽量）"),
@@ -3326,6 +3410,12 @@ class VideoPlayer:
         self._interpolate_btn.pack(side=tk.LEFT)
         self._style_toggle_button(self._interpolate_btn, self._gpu_interpolate)
 
+        # 検出GPU情報表示
+        gpu_label = f"{self._gpu_info['primary_name']} ({self._gpu_info['primary_vendor_label']})"
+        r = _row("検出GPU")
+        tk.Label(r, text=gpu_label, bg=BG_ADJ, fg=COL_BLU,
+                 font=("Segoe UI", 9), anchor="w").pack(side=tk.LEFT)
+
         # AMD AMFフレーム補間（GPUハードウェアによる動き補償型の実補間）
         r = _row("AMD AMF補間")
         self._amf_frc_btn = tk.Button(
@@ -3337,6 +3427,24 @@ class VideoPlayer:
             activebackground=BG_BTN_H, activeforeground=COL_TXT)
         self._amf_frc_btn.pack(side=tk.LEFT)
         self._style_toggle_button(self._amf_frc_btn, self._gpu_amf_frc)
+        if not self._gpu_info.get("has_amd"):
+            tk.Label(r, text="（AMD GPU専用・非AMD環境では無効）", bg=BG_ADJ, fg=COL_DIM,
+                     font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=6)
+
+        # NVIDIA RTX超解像（d3d11vpp）
+        r = _row("NVIDIA RTX超解像")
+        self._rtx_vsr_btn = tk.Button(
+            r, text="ON" if self._gpu_rtx_vsr else "OFF",
+            command=self._on_gpu_rtx_vsr,
+            bg=BG_ADJ, fg=COL_GRN if self._gpu_rtx_vsr else COL_TXT,
+            relief=tk.FLAT, bd=0,
+            font=("Segoe UI", 10), width=8, padx=6, pady=3, cursor="hand2",
+            activebackground=BG_BTN_H, activeforeground=COL_TXT)
+        self._rtx_vsr_btn.pack(side=tk.LEFT)
+        self._style_toggle_button(self._rtx_vsr_btn, self._gpu_rtx_vsr)
+        if not self._gpu_info.get("has_nvidia"):
+            tk.Label(r, text="（NVIDIA RTX専用）", bg=BG_ADJ, fg=COL_DIM,
+                     font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=6)
         r = _row("ノイズ軽減")
         self._denoise_btn = tk.Button(
             r, text="ノイズ軽減: OFF", command=self._toggle_denoise,
@@ -3408,6 +3516,24 @@ class VideoPlayer:
 
         # 映像出力
         win = self._output_tab
+
+        # 描画エンジン（VO: gpu / gpu-next）
+        r = _row("描画エンジン")
+        self._gpu_vo_var = tk.StringVar()
+        cur_vo_lbl = next((lbl for val, lbl in self._VO_OPTIONS if val == self._gpu_vo),
+                          self._VO_OPTIONS[0][1])
+        self._gpu_vo_var.set(cur_vo_lbl)
+        vo_labels = [lbl for _, lbl in self._VO_OPTIONS]
+        voom = tk.OptionMenu(r, self._gpu_vo_var, *vo_labels,
+                             command=self._on_gpu_vo)
+        voom.config(bg=BG_ADJ, fg=COL_TXT, activebackground=BG_BTN_H,
+                    activeforeground=COL_TXT, highlightthickness=0,
+                    relief=tk.FLAT, font=("Segoe UI", 10), width=26)
+        voom["menu"].config(bg=BG_ADJ, fg=COL_TXT,
+                            activebackground=BG_BTN_H, activeforeground=COL_TXT)
+        voom.pack(side=tk.LEFT)
+        tk.Label(r, text="（再起動後に反映）", bg=BG_ADJ, fg=COL_DIM,
+                 font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=6)
 
         # ディザリング
         r = _row("ディザリング")
@@ -3882,6 +4008,11 @@ class VideoPlayer:
             self._denoise = False
             self._denoise_btn.config(text="ノイズ軽減: OFF", fg=COL_TXT)
             self._style_toggle_button(self._denoise_btn, False)
+        if on and self._gpu_rtx_vsr:
+            self._gpu_rtx_vsr = False
+            if hasattr(self, "_rtx_vsr_btn"):
+                self._rtx_vsr_btn.config(text="OFF", fg=COL_TXT)
+                self._style_toggle_button(self._rtx_vsr_btn, False)
         if on and self._gpu_interpolate:
             # フレーム補間とAMD AMFフレーム補間は目的が重複し二重負荷になるため排他化
             self._gpu_interpolate = False
@@ -3900,6 +4031,66 @@ class VideoPlayer:
                 f"✓ AMD AMFフレーム補間: {'ON' if on else 'OFF'}"
                 + ("（非AMD環境では自動的に無効のままです）" if on else ""))
         self._save_gpu_settings()
+
+    def _on_gpu_rtx_vsr(self):
+        self._gpu_rtx_vsr = not self._gpu_rtx_vsr
+        on = self._gpu_rtx_vsr
+        if on and self._denoise:
+            self._denoise = False
+            self._denoise_btn.config(text="ノイズ軽減: OFF", fg=COL_TXT)
+            self._style_toggle_button(self._denoise_btn, False)
+        if on and self._gpu_amf_frc:
+            self._gpu_amf_frc = False
+            self._amf_frc_btn.config(text="OFF", fg=COL_TXT)
+            self._style_toggle_button(self._amf_frc_btn, False)
+        if hasattr(self, "_rtx_vsr_btn"):
+            self._rtx_vsr_btn.config(text="ON" if on else "OFF",
+                                     fg=COL_GRN if on else COL_TXT)
+            self._style_toggle_button(self._rtx_vsr_btn, on)
+        if on and self._gpu_hwdec in ("no", "d3d11va-copy"):
+            self._gpu_hwdec = "d3d11va"
+            try:
+                self.player["hwdec"] = "d3d11va"
+            except Exception as e:
+                _log_exception("rtx_vsr hwdec", e)
+            if hasattr(self, "_gpu_hwdec_var"):
+                lbl = next((l for v, l in self._HWDEC_OPTIONS if v == "d3d11va"), None)
+                if lbl:
+                    self._gpu_hwdec_var.set(lbl)
+        self._apply_vf_chain()
+        self._gpu_status.set(
+            f"✓ NVIDIA RTX超解像: {'ON（D3D11再生支援で有効）' if on else 'OFF'}")
+        self._save_gpu_settings()
+
+    def _on_gpu_vo(self, lbl):
+        val = next((v for v, l in self._VO_OPTIONS if l == lbl), "gpu")
+        self._gpu_vo = val
+        self._gpu_status.set(f"✓ 描画エンジン: {val}（アプリ再起動後に反映されます）")
+        self._save_gpu_settings()
+
+    def _select_lr_mode(self, mode):
+        if mode not in ("global_tone", "local_retinex"):
+            return
+        with self._rt_state_lock:
+            self._lr_mode = mode
+        if hasattr(self, "_lr_mode_btns"):
+            for k, btn in self._lr_mode_btns.items():
+                self._set_button_selected(btn, k == mode, "accent")
+        if not self._rt_enabled and self._manual_shadow_lift.get() > 0.01:
+            self._on_manual_shadow_lift()
+        else:
+            self._shader_opts["lv_mode"] = 1.0 if mode == "local_retinex" else 0.0
+            self._apply_shader_opts()
+        self._save_gpu_settings()
+
+    def _toggle_lr_overlay(self):
+        with self._rt_state_lock:
+            self._lr_overlay = not self._lr_overlay
+            on = self._lr_overlay
+        if hasattr(self, "_lr_overlay_btn"):
+            self._set_button_selected(self._lr_overlay_btn, on, "success")
+        self._shader_opts["lv_overlay"] = 1.0 if on else 0.0
+        self._apply_shader_opts()
 
     def _apply_anime4k_preset(self, name, *, save=True, show_status=True):
         files = ANIME4K_PRESETS.get(name)
@@ -3962,16 +4153,21 @@ class VideoPlayer:
 
     def _apply_glsl_shaders(self):
         try:
-            paths = self._gpu_glsl + [_RT_CONTRAST_SHADER_PATH, _RT_SHADOW_SHADER_PATH]
+            paths = self._gpu_glsl + [
+                _RT_CONTRAST_SHADER_PATH,
+                _RT_SHADOW_SHADER_PATH,
+                _RT_LUMA_RESTORE_SHADER_PATH,
+            ]
             for path in paths:
                 if not os.path.isfile(path):
                     raise FileNotFoundError(path)
             self.player.command("change-list", "glsl-shaders", "clr", "")
             for p in self._gpu_glsl:
                 self.player.command("change-list", "glsl-shaders", "append", p)
-            # 追加コントラスト・シャドウリフトは手動でも使えるため、常時読込する（強度0なら無処理）。
+            # 追加コントラスト・シャドウリフト・Luma Restoreは常時読込する（強度0なら無処理）。
             self.player.command("change-list", "glsl-shaders", "append", _RT_CONTRAST_SHADER_PATH)
             self.player.command("change-list", "glsl-shaders", "append", _RT_SHADOW_SHADER_PATH)
+            self.player.command("change-list", "glsl-shaders", "append", _RT_LUMA_RESTORE_SHADER_PATH)
             self._rt_analysis_revision += 1
             self._last_shader_opts = None
             if "contrast" in self._adj_vars:
@@ -4016,7 +4212,26 @@ class VideoPlayer:
         """画質タブのシャドウリフトスライダー操作時に呼ばれる。AUTO稼働中は無視する
         （スライダー自体もAUTO ON時はdisabledになるが、念のため二重に防ぐ）。"""
         if not self._rt_enabled:
-            self._apply_shadow_lift(self._manual_shadow_lift.get() / 100.0)
+            val = max(0.0, min(1.0, self._manual_shadow_lift.get() / 100.0))
+            if val > 0.001:
+                # 手動スライダーもLuma Restoreシェーダー（ハイライト保護・黒締め・デバンド付き）で処理
+                self._shader_opts["shadow_lift"] = 0.0
+                self._shader_opts.update({
+                    "lv_enable": val,
+                    "lv_mode": 1.0 if self._lr_mode == "local_retinex" else 0.0,
+                    "lv_shadow_lift": 0.45 + val * 1.35,
+                    "lv_gamma_exp": max(0.45, 1.0 - val * 0.45),
+                    "lv_highlight_protect": 0.88,
+                    "lv_black_anchor": 0.25,
+                    "lv_deband": 0.65,
+                    "lv_detail_sharp": 0.30,
+                    "lv_grain": 0.20,
+                    "lv_overlay": 1.0 if self._lr_overlay else 0.0,
+                })
+                self._apply_shader_opts()
+            else:
+                self._shader_opts["lv_enable"] = 0.0
+                self._apply_shadow_lift(0.0)
 
     def _on_gpu_hwdec(self, lbl):
         val = next(v for v, l in self._HWDEC_OPTIONS if l == lbl)
@@ -4140,6 +4355,9 @@ class VideoPlayer:
             "tonemapping": self._gpu_tonemapping,
             "deinterlace": self._gpu_deinterlace,
             "amf_frc":     self._gpu_amf_frc,
+            "rtx_vsr":     self._gpu_rtx_vsr,
+            "vo":          self._gpu_vo,
+            "lr_mode":     self._lr_mode,
             "glsl":        self._gpu_glsl,
             "quality_preset": self._quality_preset,
         }
@@ -4180,14 +4398,19 @@ class VideoPlayer:
             ):
                 if data.get(key) in [value for value, _ in choices]:
                     setattr(self, attr, data[key])
-            for key in ("deband", "sigmoid", "correct_ds", "interpolate", "deinterlace", "amf_frc"):
+            for key in ("deband", "sigmoid", "correct_ds", "interpolate", "deinterlace", "amf_frc", "rtx_vsr"):
                 if isinstance(data.get(key), bool):
                     setattr(self, "_gpu_" + key, data[key])
+            if data.get("vo") in ("gpu", "gpu-next"):
+                self._gpu_vo = data["vo"]
+            if data.get("lr_mode") in ("global_tone", "local_retinex"):
+                self._lr_mode = data["lr_mode"]
             self._gpu_antiring = _bounded_number(data.get("antiring"), 0, 0, 1)
             paths = data.get("glsl", [])
             self._gpu_glsl = [p for p in paths if isinstance(p, str) and os.path.isfile(p)] if isinstance(paths, list) else []
             if self._gpu_amf_frc:
                 self._gpu_interpolate = False
+                self._gpu_rtx_vsr = False
             saved_preset = data.get("quality_preset", "カスタム")
             self._quality_preset = saved_preset if saved_preset in QUALITY_PRESETS else "カスタム"
         except Exception:
@@ -4523,6 +4746,7 @@ class VideoPlayer:
             with open(ADJ_SETTINGS, encoding="utf-8") as f:
                 data = json.load(f)
             rt_mode = data.get("rt_mode")
+            rt_mode = _RT_MODE_ALIASES.get(rt_mode, rt_mode)
             if rt_mode in RT_MODES:
                 self._rt_mode = rt_mode
         except Exception:
@@ -4562,6 +4786,7 @@ class VideoPlayer:
                     self._adj_vars[k][0].set(round(_bounded_number(data[k], default, lo, hi)))
                     self._on_adjust(k)
             rt_mode = data.get("rt_mode")
+            rt_mode = _RT_MODE_ALIASES.get(rt_mode, rt_mode)
             if rt_mode in RT_MODES:
                 self._rt_mode = rt_mode
             else:
@@ -4602,12 +4827,12 @@ class VideoPlayer:
         また、amf_frcが絡む切り替えはAMDのGPUハードウェアコンテキストの
         再初期化を伴うため、一度チェーンを空にしてから間を置いて次のフィルタを
         設定することで、切り替え直後の一時的な不安定化を避ける。"""
-        if self._amf_frc_effective():
-            vf_str = "amf_frc=fallback=yes"
-        elif self._denoise:
-            vf_str = "hqdn3d"
-        else:
-            vf_str = ""
+        rtx_vsr_eff = bool(getattr(self, "_gpu_rtx_vsr", False) and self._gpu_info.get("has_nvidia"))
+        vf_str = lumveil_gpu.build_vf_chain(
+            amf_frc_effective=self._amf_frc_effective(),
+            rtx_vsr_effective=rtx_vsr_eff,
+            denoise=self._denoise,
+        )
         try:
             self.player.command("vf", "set", "")
         except Exception:
@@ -4616,8 +4841,13 @@ class VideoPlayer:
         def _set_target(target=vf_str):
             try:
                 self.player.command("vf", "set", target)
-            except Exception:
-                pass
+            except Exception as e:
+                _log_exception(f"vf set ({target})", e)
+                if target:
+                    try:
+                        self.player.command("vf", "set", "")
+                    except Exception:
+                        pass
         self._after_current_file(50, _set_target)
 
     def _toggle_denoise(self):
@@ -5026,9 +5256,15 @@ class VideoPlayer:
         decoding = "再生準備中" if not prop("video-params") else (
             f"GPU: {hwdec}" if hwdec and hwdec != "no" else "CPU（ソフトウェアデコード）")
         params = prop("video-params") or {}
+        gpu_name = self._gpu_info.get("primary_name", "未検出")
+        gpu_vendor = self._gpu_info.get("primary_vendor_label", "不明")
+        lr_label = "局所Retinex" if self._lr_mode == "local_retinex" else "グローバル階調"
         return (f"ファイル: {os.path.basename(self._current_path)}\n\n"
+                f"検出GPU: {gpu_name} ({gpu_vendor})\n"
                 f"映像デコード（実際）: {decoding}\n"
                 f"GPU支援（設定）: {self._gpu_hwdec}\n"
+                f"描画エンジン（設定）: {self._gpu_vo}\n"
+                f"暗闇補正方式: {lr_label}\n"
                 f"映像: {params.get('w', '--')} × {params.get('h', '--')}\n"
                 f"元のフレームレート: {prop('container-fps') or '--'} fps\n"
                 f"ドロップフレーム: {prop('frame-drop-count') or 0}\n"
@@ -5391,7 +5627,7 @@ class VideoPlayer:
             else:
                 self._sync_rt_mode_buttons()
             return
-        self._rt_mode = name
+        self._rt_mode = _RT_MODE_ALIASES.get(name, name)
         self._mark_quality_custom()
         if not self._rt_enabled:
             self._toggle_rt_adj()
@@ -5447,11 +5683,19 @@ class VideoPlayer:
                     except Exception:
                         pass
                 self._pre_rt_adj = None
-            # AUTO停止時はシャドウリフトを0に戻すのではなく、手動スライダーの値を復元する。
+            # AUTO停止時はLuma Restoreゲートを戻し、手動スライダーの値を復元する。
+            if hasattr(self, "_lr_temporal"):
+                self._lr_temporal.reset()
+            self._lr_pending_opts = None
+            self._lr_current_opts = None
             manual_sl = self._manual_shadow_lift.get() / 100.0
             self._rt_current["shadow_lift"] = manual_sl
             self._rt_targets["shadow_lift"] = manual_sl
-            self._apply_shadow_lift(manual_sl)
+            if manual_sl > 0.001 and hasattr(self, "_on_manual_shadow_lift"):
+                self._on_manual_shadow_lift()
+            else:
+                self._shader_opts["lv_enable"] = 0.0
+                self._apply_shadow_lift(manual_sl)
             self._apply_glsl_shaders()
             if hasattr(self, "_shadow_lift_scale"):
                 self._shadow_lift_scale.config(state=tk.NORMAL)
@@ -5471,6 +5715,10 @@ class VideoPlayer:
             self._rt_generation += 1
             self._rt_baseline = None
             self._manual_status_stats = None
+            if hasattr(self, "_lr_temporal"):
+                self._lr_temporal.reset()
+            self._lr_pending_opts = None
+            self._lr_current_opts = None
             # Never clear an event an older worker still owns.
             self._rt_stop = threading.Event()
             self._rt_applied_values.clear()
@@ -5626,9 +5874,23 @@ class VideoPlayer:
                 # ソース空間(ベースラインと同じ空間)へ逆補正する。これを怠ると
                 # 補正量が測定に跳ね返る自己フィードバックで発振する(実測で確認済み)。
                 # mpv実式: out = in*k_c + 2.55*b(実測校正)、chroma_out = chroma*k_s
-                cur_adj = dict(self._rt_current)
+                state_lock = getattr(self, "_rt_state_lock", None)
+                if state_lock:
+                    with state_lock:
+                        cur_adj = dict(self._rt_current)
+                        cur_rt_mode = self._rt_mode
+                        cur_lr_mode = getattr(self, "_lr_mode", "global_tone")
+                        cur_lr_overlay = getattr(self, "_lr_overlay", False)
+                else:
+                    cur_adj = dict(self._rt_current)
+                    cur_rt_mode = self._rt_mode
+                    cur_lr_mode = getattr(self, "_lr_mode", "global_tone")
+                    cur_lr_overlay = getattr(self, "_lr_overlay", False)
+                player_ref = self.player
+                if player_ref is None:
+                    break
                 signature = (media_generation, round(pos_ms, 1), self._rt_analysis_revision,
-                             self._rt_mode, self._dark_thresh,
+                             cur_rt_mode, cur_lr_mode, cur_lr_overlay, self._dark_thresh,
                              tuple(int(round(cur_adj.get(key, 0.0))) for key in
                                    ("brightness", "contrast", "gamma", "saturation")),
                              round(cur_adj.get("shadow_lift", 0.0), 3))
@@ -5647,7 +5909,48 @@ class VideoPlayer:
                 b_adj = cur_adj.get("brightness", 0.0)
                 dark_thresh = min(255, int(60 * k_c + 2.55 * b_adj))
 
-                stats = analyze_current_frame(self.player, dark_thresh=dark_thresh)
+                stats = analyze_current_frame(player_ref, dark_thresh=dark_thresh)
+                lr_mod = globals().get("lumveil_restore")
+                lr_temporal = getattr(self, "_lr_temporal", None)
+                lr_active = False
+                if lr_mod is not None and lr_temporal is not None and path and os.path.isfile(path):
+                    # Open-loop sampling from source file via ffmpeg so GLSL output never feeds back!
+                    ff_pipe = globals().get("_ffmpeg_pipe")
+                    frame_img = ff_pipe(path, max(0.0, pos_ms / 1000.0), 64, 36, timeout=1.5) if ff_pipe else None
+                    if frame_img is not None:
+                        preset = lr_mod.get_restore_preset(cur_rt_mode)
+                        eff_gate = max(0.0, min(1.0, preset["scene_gate"] + (0.75 - self._dark_thresh) * 0.50))
+                        lr_stats = lr_mod.analyze_restore_frame(
+                            frame_img,
+                            highlight_protect=preset["highlight_protect"],
+                            scene_gate=eff_gate,
+                            shadow_lift=preset["shadow_lift"],
+                        )
+                        t_state = lr_temporal.update(lr_stats, temporal_smooth=0.75)
+                        self._lr_pending_opts = lr_mod.build_restore_shader_opts(
+                            enable=t_state["scene_w"],
+                            mode=cur_lr_mode,
+                            preset=preset,
+                            temporal=t_state,
+                            overlay=cur_lr_overlay,
+                        )
+                        lr_active = True
+                if stats and self._rt_worker_valid(stop_event, generation, media_generation) and lr_active:
+                    # Luma Restore handles all correction in GLSL; keep mpv equalizer at user base.
+                    sample_signature = signature
+                    sample_time = time.monotonic()
+                    sample_wall_time = time.time()
+                    lr_opts_now = self._lr_pending_opts or {}
+                    en = lr_opts_now.get("lv_enable", 0.0)
+                    mode_label = "局所Retinex" if cur_lr_mode == "local_retinex" else "グローバル階調"
+                    status_text = (
+                        f"✓ 補正なし(十分明るい場面) [{mode_label}]"
+                        if en < 0.01
+                        else f"🔄 暗部を補正中({cur_rt_mode} / {mode_label})  ゲート:{en:.2f}"
+                    )
+                    post_result(status_text, dict(base_adj, shadow_lift=0.0))
+                    stop_event.wait(0.5)
+                    continue
                 if stats and self._rt_worker_valid(stop_event, generation, media_generation):
                     sample_signature = signature
                     sample_time = time.monotonic()
@@ -5806,7 +6109,24 @@ class VideoPlayer:
             # シャドウリフト（float 0.0〜1.0のGLSL空間、int丸めはしない）
             sl_cur = self._rt_current.get("shadow_lift", 0.0)
             sl_tgt = self._rt_targets.get("shadow_lift", 0.0)
-            if abs(sl_cur - sl_tgt) > 0.005:
+            lr_opts = getattr(self, "_lr_pending_opts", None)
+            if lr_opts:
+                # Luma Restoreシェーダー稼働時は旧shadow_liftを0に抑え二重適用を防ぐ
+                cur_lr = getattr(self, "_lr_current_opts", None)
+                if cur_lr is None:
+                    cur_lr = dict(lr_opts)
+                else:
+                    smooth_keys = ("lv_enable", "lv_gamma_exp", "lv_bright_luma", "lv_wb_r", "lv_wb_b")
+                    for k, v in lr_opts.items():
+                        if k in smooth_keys and k in cur_lr:
+                            cur_lr[k] = cur_lr[k] + (v - cur_lr[k]) * ALPHA
+                        else:
+                            cur_lr[k] = v
+                self._lr_current_opts = cur_lr
+                self._shader_opts.update(cur_lr)
+                self._shader_opts["shadow_lift"] = 0.0
+                self._rt_current["shadow_lift"] = sl_tgt
+            elif abs(sl_cur - sl_tgt) > 0.005:
                 sl_new = sl_cur + (sl_tgt - sl_cur) * ALPHA
                 self._rt_current["shadow_lift"] = sl_new
                 self._apply_shadow_lift(sl_new, flush=False)

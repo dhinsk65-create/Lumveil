@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 
 !define APP_NAME "Lumveil"
-!define APP_VERSION "2.1.0"
+!define APP_VERSION "2.2.0"
 !define APP_PUBLISHER "Fan"
 !define APP_EXE "Lumveil.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lumveil"
@@ -111,13 +111,13 @@ uninstall_check_failed:
 uninstall_check_done:
 FunctionEnd
 
-VIProductVersion "2.1.0.0"
+VIProductVersion "2.2.0.0"
 VIAddVersionKey /LANG=${LANG_JAPANESE} "ProductName" "Lumveil"
-VIAddVersionKey /LANG=${LANG_JAPANESE} "ProductVersion" "2.1.0"
+VIAddVersionKey /LANG=${LANG_JAPANESE} "ProductVersion" "2.2.0"
 VIAddVersionKey /LANG=${LANG_JAPANESE} "CompanyName" "Fan"
 VIAddVersionKey /LANG=${LANG_JAPANESE} "LegalCopyright" "Copyright (c) 2026 Fan"
 VIAddVersionKey /LANG=${LANG_JAPANESE} "FileDescription" "Lumveil Video Player Installer"
-VIAddVersionKey /LANG=${LANG_JAPANESE} "FileVersion" "2.1.0.0"
+VIAddVersionKey /LANG=${LANG_JAPANESE} "FileVersion" "2.2.0.0"
 
 Section "Lumveil" SEC_MAIN
   SectionIn RO
